@@ -839,4 +839,1146 @@ function parseTargetCodes(rawText) {
     if (allPureCodes) {
       parts.forEach(pushCode);
     } else {
-      const found = parts.filter((p) => itemMap[p] || /^\d{
+      const found = parts.filter((p) => itemMap[p] || /^\d{5,}$/.test(p));
+      if (found.length) found.forEach(pushCode);
+      else pushCode(parts[0]);
+    }
+  }
+  return out;
+}
+
+function getTodayDoneMap() {
+  const map = {};
+  for (let i = 0; i < recent.length; i++) {
+    const r = recent[i];
+    if (!r || r.state === 'failed' || !r.code) continue;
+    if (!map[r.code]) map[r.code] = { qty: 0, count: 0 };
+    map[r.code].qty = round(map[r.code].qty + (Number(r.qty) || 0));
+    map[r.code].count += 1;
+  }
+  return map;
+}
+
+function updateTargetModalParseInfo() {
+  const codes = parseTargetCodes($('targetInput').value);
+  let matched = 0;
+  for (let i = 0; i < codes.length; i++) {
+    if (itemMap[codes[i]]) matched++;
+  }
+  const unreg = codes.length - matched;
+  $('targetParseInfo').textContent = '인식: ' + codes.length + '종 (마스터 ' + matched + '종' + (unreg > 0 ? ' · 미등록 ' + unreg + '종' : '') + ')';
+}
+
+function openTargetModal() {
+  pauseCameraForInput();
+  const active = getActiveTargets();
+  $('targetModalSub').textContent = todayStr + ' 기준 저장 · auto-order 복사 코드(쉼표·줄바꿈 구분)';
+  $('targetInput').value = active.codes.join('\n');
+  updateTargetModalParseInfo();
+  $('targetModal').hidden = false;
+  setTimeout(() => $('targetInput').focus(), 40);
+}
+
+function closeTargetModal() {
+  $('targetModal').hidden = true;
+  if (!current && $('editModal').hidden && $('pairModal').hidden) startCamera();
+}
+
+$('btnOpenTargetModal').addEventListener('click', openTargetModal);
+$('targetModal').addEventListener('click', (e) => {
+  if (e.target === $('targetModal')) closeTargetModal();
+});
+$('targetInput').addEventListener('input', updateTargetModalParseInfo);
+
+$('btnPasteClip').addEventListener('click', async () => {
+  try {
+    if (!navigator.clipboard || !navigator.clipboard.readText) {
+      return toast('입력 칸을 길게 눌러 직접 붙여넣기 해주세요.');
+    }
+    const text = await navigator.clipboard.readText();
+    if (!text || !text.trim()) return toast('클립보드가 비어 있습니다.');
+    $('targetInput').value = text;
+    updateTargetModalParseInfo();
+    toast('클립보드 내용을 붙여넣었습니다.');
+  } catch (e) {
+    toast('입력 칸을 길게 눌러 붙여넣기 해주세요.');
+  }
+});
+
+$('btnSaveTargets').addEventListener('click', () => {
+  const codes = parseTargetCodes($('targetInput').value);
+  saveLocalTargets(codes);
+  closeTargetModal();
+  setViewMode('target');
+  toast(codes.length ? todayStr + ' 실사대상 ' + codes.length + '종이 저장되었습니다.' : '오늘 실사대상 목록을 비웠습니다.');
+});
+
+$('btnClearTargets').addEventListener('click', () => {
+  if (!$('targetInput').value.trim() && !localTargetCodes.length) return;
+  if (!confirm('오늘(' + todayStr + ') 붙여넣은 실사대상 목록을 모두 비울까요?')) return;
+  $('targetInput').value = '';
+  saveLocalTargets([]);
+  updateTargetModalParseInfo();
+  renderRecent();
+  toast('대상 목록을 비웠습니다.');
+});
+
+$('btnTogglePending').addEventListener('click', () => {
+  onlyPendingTargets = !onlyPendingTargets;
+  $('btnTogglePending').classList.toggle('on', onlyPendingTargets);
+  renderRecent();
+});
+
+function updateWorkerUI() {
+  $('todayBadge').textContent = todayStr;
+  if (currentWorker) {
+    $('workerText').textContent = currentWorker;
+    $('workerBtn').classList.add('worker-active');
+  } else {
+    $('workerText').textContent = '작업자 입력';
+    $('workerBtn').classList.remove('worker-active');
+  }
+}
+$('workerBtn').addEventListener('click', () => {
+  const name = prompt('작업자 이름을 입력해주세요.\n구글 시트에 [' + todayStr + '_이름] 탭이 자동 생성됩니다.', currentWorker);
+  if (name !== null) {
+    currentWorker = name.trim();
+    localStorage.setItem('inv_worker', currentWorker);
+    updateWorkerUI();
+    renderRecent();
+  }
+});
+
+function getLooseMult(item) {
+  if (item.looseMult && item.looseMult >= 1) return item.looseMult;
+  const c = String(item.code || '').trim();
+  if (DEFAULT_CODE_MULTS.hasOwnProperty(c)) return DEFAULT_CODE_MULTS[c];
+  const n = String(item.name || '').replace(/\s+/g, '');
+  const v = String(item.vendor || '').replace(/\s+/g, '');
+  for (const r of DEFAULT_KEYWORD_RULES) {
+    const m = r.match.replace(/\s+/g, '');
+    if (r.type === 'name' && n.indexOf(m) > -1) return r.mult;
+    if (r.type === 'vendor' && (v.indexOf(m) > -1 || n.indexOf(m) > -1)) return r.mult;
+  }
+  return 1;
+}
+
+/* ════════ 무대기 즉시 실행 카메라 엔진 ════════ */
+let mediaStream = null;
+let nativeDetector = null;
+let fallbackScanner = null;
+let usingFallback = false;
+let camActive = false;
+let camStarting = false;
+let scanPaused = false;
+let scanTimer = null;
+let sleepTimer = null;
+let torchOn = false;
+let lastScan = { code: '', t: 0 };
+
+const cropCanvas = document.createElement('canvas');
+const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
+
+function getVideoTrack() {
+  if (mediaStream) {
+    const tracks = mediaStream.getVideoTracks();
+    if (tracks && tracks.length) return tracks[0];
+  }
+  const fVideo = document.querySelector('#fallbackReader video');
+  if (fVideo && fVideo.srcObject) {
+    const tracks = fVideo.srcObject.getVideoTracks();
+    if (tracks && tracks.length) return tracks[0];
+  }
+  return null;
+}
+
+$('cam').addEventListener('click', async (e) => {
+  if (e.target.closest('#camHold') || e.target.closest('#camSleep')) return;
+  if (!camActive || scanPaused) return;
+  resetSleepTimer();
+  const track = getVideoTrack();
+  if (!track) return;
+  try {
+    torchOn = !torchOn;
+    await track.applyConstraints({ advanced: [{ torch: torchOn }] });
+    $('camLed').classList.toggle('torch', torchOn);
+    $('camSubHint').textContent = torchOn ? '🔦 조명 켜짐 (탭: 끄기)' : '화면 탭: 🔦조명';
+  } catch (err) {
+    torchOn = false;
+    toast('이 기기에서는 브라우저 조명 제어를 지원하지 않습니다.');
+  }
+});
+
+function resetSleepTimer() {
+  clearTimeout(sleepTimer);
+  if (camActive && !scanPaused) {
+    sleepTimer = setTimeout(() => stopCameraCompletely(), SLEEP_TIMEOUT_MS);
+  }
+}
+
+function showCamError(title, desc) {
+  camActive = false;
+  camStarting = false;
+  $('camLed').classList.add('warn');
+  $('camText').textContent = title;
+  $('camSleepTitle').textContent = '⚠️ ' + title;
+  $('camSleepDesc').textContent = desc;
+  $('camSleep').hidden = false;
+}
+
+async function initNativeDetector() {
+  if (nativeDetector) return true;
+  if (!('BarcodeDetector' in window)) return false;
+  try {
+    const supported = await window.BarcodeDetector.getSupportedFormats();
+    const wanted = ['code_128', 'code_39', 'code_93', 'ean_13', 'ean_8', 'itf', 'upc_a', 'qr_code', 'data_matrix']
+      .filter((f) => supported.indexOf(f) > -1);
+    if (!wanted.length) return false;
+    nativeDetector = new window.BarcodeDetector({ formats: wanted });
+    return true;
+  } catch (e) { return false; }
+}
+
+function withTimeout(promise, ms, errMsg) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(errMsg)), ms))
+  ]);
+}
+
+async function startCamera() {
+  if (camStarting) return;
+  $('camSleep').hidden = true;
+  $('camHold').hidden = true;
+  $('camLed').classList.remove('warn');
+
+  if (camActive) {
+    scanPaused = false;
+    if (!usingFallback) {
+      try { await $('camVideo').play(); } catch (e) {}
+    } else if (fallbackScanner) {
+      try { fallbackScanner.resume(); } catch (e) {}
+    }
+    $('camText').textContent = '바코드에 갖다 대면 바로 찍힙니다';
+    resetSleepTimer();
+    return;
+  }
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showCamError('카메라를 지원하지 않는 환경입니다', '크롬(Chrome) 또는 사파리 브라우저에서 https 주소로 열어주세요.');
+    return;
+  }
+
+  camStarting = true;
+  $('camText').textContent = '카메라 연결 중...';
+
+  const hasNative = await initNativeDetector();
+
+  if (hasNative) {
+    try {
+      mediaStream = await withTimeout(
+        navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }
+        }),
+        7000,
+        '카메라 응답 시간 초과 (다른 탭에서 카메라를 사용 중인지 확인해주세요)'
+      );
+      const video = $('camVideo');
+      video.hidden = false;
+      $('fallbackReader').hidden = true;
+      video.srcObject = mediaStream;
+      await video.play();
+
+      const track = getVideoTrack();
+      if (track && track.getCapabilities) {
+        try {
+          const caps = track.getCapabilities();
+          const adv = {};
+          if (caps.focusMode && caps.focusMode.indexOf('continuous') > -1) adv.focusMode = 'continuous';
+          if (caps.zoom && caps.zoom.max >= 1.25) adv.zoom = Math.min(caps.zoom.max, 1.25);
+          if (Object.keys(adv).length) await track.applyConstraints({ advanced: [adv] });
+        } catch (e) {}
+      }
+
+      usingFallback = false;
+      camActive = true;
+      camStarting = false;
+      scanPaused = false;
+      $('camText').textContent = '바코드에 갖다 대면 바로 찍힙니다';
+      startNativeScanLoop();
+      resetSleepTimer();
+      return;
+    } catch (e) {
+      camStarting = false;
+      const msg = String((e && (e.name || e.message)) || e);
+      if (/NotAllowed|Permission/i.test(msg)) {
+        showCamError('카메라 권한이 차단되어 있습니다', '주소창 왼쪽 자물쇠/설정 아이콘을 눌러 카메라를 허용한 뒤 아래 버튼을 눌러주세요.');
+      } else if (/NotReadable|TrackStart|시간 초과/i.test(msg)) {
+        showCamError('다른 탭에서 카메라가 켜져 있습니다', '기존 재고실사 탭을 닫거나 아래 버튼을 눌러 카메라를 다시 연결하세요.');
+      } else {
+        showCamError('카메라 연결 실패', '아래 버튼을 눌러 다시 시도하거나 상단 검색창으로 품번을 입력하세요.');
+      }
+      return;
+    }
+  }
+
+  loadAndStartFallback();
+}
+
+function loadAndStartFallback() {
+  if (typeof Html5Qrcode !== 'undefined') {
+    startFallbackScanner();
+    return;
+  }
+  $('camText').textContent = '보조 스캐너 불러오는 중...';
+  const s = document.createElement('script');
+  s.src = 'https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js';
+  s.onload = () => startFallbackScanner();
+  s.onerror = () => showCamError('스캐너 엔진 로드 실패', '네트워크 상태를 확인한 뒤 다시 시도해주세요.');
+  document.head.appendChild(s);
+}
+
+async function startFallbackScanner() {
+  usingFallback = true;
+  $('camVideo').hidden = true;
+  $('fallbackReader').hidden = false;
+
+  if (!fallbackScanner) {
+    const F = Html5QrcodeSupportedFormats;
+    fallbackScanner = new Html5Qrcode('fallbackReader', {
+      verbose: false,
+      formatsToSupport: [F.CODE_128, F.CODE_39, F.CODE_93, F.EAN_13, F.EAN_8, F.ITF, F.UPC_A, F.QR_CODE, F.DATA_MATRIX]
+    });
+  }
+  try {
+    await fallbackScanner.start(
+      { facingMode: 'environment' },
+      { fps: 15, disableFlip: true },
+      onDecode,
+      () => {}
+    );
+    camActive = true;
+    camStarting = false;
+    scanPaused = false;
+    $('camText').textContent = '바코드에 갖다 대면 바로 찍힙니다';
+    resetSleepTimer();
+  } catch (e) {
+    showCamError('카메라를 켤 수 없습니다', '카메라 권한 허용 후 아래 버튼을 눌러주세요.');
+  }
+}
+
+function startNativeScanLoop() {
+  clearInterval(scanTimer);
+  let busy = false;
+  scanTimer = setInterval(async () => {
+    if (!camActive || scanPaused || busy || !nativeDetector) return;
+    const video = $('camVideo');
+    const camBox = $('cam');
+    const vw = video.videoWidth, vh = video.videoHeight;
+    const cw = camBox.clientWidth, ch = camBox.clientHeight;
+    if (!vw || !vh || !cw || !ch) return;
+
+    busy = true;
+    try {
+      const scale = Math.max(cw / vw, ch / vh);
+      const visW = Math.floor(cw / scale);
+      const visH = Math.floor(ch / scale);
+      const sx = Math.floor((vw - visW) / 2);
+      const sy = Math.floor((vh - visH) / 2);
+
+      cropCanvas.width = visW;
+      cropCanvas.height = visH;
+      cropCtx.drawImage(video, sx, sy, visW, visH, 0, 0, visW, visH);
+
+      const barcodes = await nativeDetector.detect(cropCanvas);
+      if (barcodes && barcodes.length > 0) {
+        const rawValue = String(barcodes[0].rawValue || '').trim();
+        if (rawValue) onDecode(rawValue);
+      }
+    } catch (e) {} finally { busy = false; }
+  }, 60);
+}
+
+function pauseCameraForInput() {
+  scanPaused = true;
+  clearTimeout(sleepTimer);
+  if (!usingFallback) {
+    try { $('camVideo').pause(); } catch (e) {}
+  } else if (fallbackScanner) {
+    try { fallbackScanner.pause(true); } catch (e) {}
+  }
+}
+
+async function stopCameraCompletely() {
+  clearTimeout(sleepTimer);
+  clearInterval(scanTimer);
+  torchOn = false;
+  camStarting = false;
+  $('camLed').classList.remove('torch');
+  $('camSubHint').textContent = '화면 탭: 🔦조명';
+  if (mediaStream) {
+    mediaStream.getTracks().forEach((t) => t.stop());
+    mediaStream = null;
+  }
+  if (usingFallback && fallbackScanner && camActive) {
+    try { await fallbackScanner.stop(); } catch (e) {}
+  }
+  camActive = false;
+  scanPaused = false;
+  if (!current) {
+    $('camSleepTitle').textContent = '🔋 절전 대기 모드 (카메라 꺼짐)';
+    $('camSleepDesc').textContent = '화면을 탭하면 즉시 스캔이 다시 시작됩니다';
+    $('camSleep').hidden = false;
+  }
+}
+
+$('camSleep').addEventListener('click', () => startCamera());
+
+function onDecode(text) {
+  const code = String(text).trim();
+  const now = Date.now();
+  if (code === lastScan.code && now - lastScan.t < 1200) return;
+  lastScan = { code, t: now };
+  if (scanPaused || current || !code) return;
+
+  const item = items.find((m) => m.code === code) ||
+               itemsByLen.find((m) => m.code.length >= 4 && code.indexOf(m.code) > -1);
+  if (item) {
+    $('cam').classList.add('hit');
+    setTimeout(() => $('cam').classList.remove('hit'), 250);
+    pick(item, 'scan');
+  } else {
+    rejectScan(code);
+  }
+}
+
+function rejectScan(code) {
+  beep(true);
+  resetSleepTimer();
+  $('cam').classList.add('reject');
+  setTimeout(() => $('cam').classList.remove('reject'), 400);
+  $('item').className = 'item-monitor reject';
+  $('itemCode').textContent = code;
+  $('itemName').textContent = '관리 대상 자재가 아닙니다 (단량 미등록)';
+  $('itemPairBadge').hidden = true;
+}
+
+/* ════════ 자재 선택 · 계산 · 저장 ════════ */
+function round(n) { return Math.round(n * 10000) / 10000; }
+function fmt(n) { return Number(n || 0).toLocaleString('ko-KR', { maximumFractionDigits: 4 }); }
+function esc(s) { return String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+
+function renderAdjBadge(badgeEl, val) {
+  if (!val) {
+    badgeEl.hidden = true;
+    return;
+  }
+  badgeEl.hidden = false;
+  badgeEl.textContent = val > 0 ? '+' + val + '롤' : val + '롤';
+  badgeEl.classList.toggle('neg', val < 0);
+}
+
+$('btnAdjUp').addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!current) return;
+  looseAdj = round(looseAdj + 1);
+  renderAdjBadge($('adjBadge'), looseAdj);
+  updateCalc();
+});
+
+$('btnAdjDown').addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!current) return;
+  looseAdj = round(looseAdj - 1);
+  renderAdjBadge($('adjBadge'), looseAdj);
+  updateCalc();
+});
+
+$('looseField').addEventListener('click', (e) => {
+  if (!e.target.closest('.step-btn') && !$('loose').disabled) {
+    $('loose').focus();
+  }
+});
+
+function pick(item, source) {
+  current = item;
+  looseAdj = 0;
+  renderAdjBadge($('adjBadge'), 0);
+
+  pauseCameraForInput();
+  $('app').classList.add('picking');
+  $('camHold').hidden = false;
+
+  const lMult = item.looseMult || 1;
+  $('item').className = 'item-monitor active';
+  $('itemCode').textContent = item.code + (item.vendor ? ' · ' + item.vendor : '');
+  $('itemUnit').textContent = '1파렛트=' + fmt(item.unit);
+  $('itemUnit').hidden = false;
+
+  if (item.pairCode) {
+    $('itemPairBadge').textContent = '🔗 세트자재';
+    $('itemPairBadge').hidden = false;
+  } else {
+    $('itemPairBadge').hidden = true;
+  }
+
+  if (lMult > 1) {
+    $('itemLooseUnit').textContent = '잔량 1묶음=' + lMult + '롤';
+    $('itemLooseUnit').hidden = false;
+    $('looseLabel').textContent = '잔량 묶음 (×' + lMult + '롤)';
+    $('looseHead').classList.add('mult-on');
+  } else {
+    $('itemLooseUnit').hidden = true;
+    $('looseLabel').textContent = '잔량 (1롤/낱개)';
+    $('looseHead').classList.remove('mult-on');
+  }
+
+  $('itemName').textContent = item.name;
+
+  ['loose', 'pallets', 'note', 'btnAdjUp', 'btnAdjDown'].forEach((id) => {
+    $(id).disabled = false;
+    if ($(id).tagName === 'INPUT') $(id).value = '';
+  });
+  updateCalc();
+  if (source === 'scan') beep(false);
+  if (source === 'target') window.scrollTo({ top: 0, behavior: 'smooth' });
+  setTimeout(() => $('loose').focus({ preventScroll: true }), 40);
+}
+
+function cancelPick() {
+  current = null;
+  looseAdj = 0;
+  pendingPairCalc = null;
+  $('pairModal').hidden = true;
+  renderAdjBadge($('adjBadge'), 0);
+  document.activeElement && document.activeElement.blur();
+  $('app').classList.remove('picking');
+  $('camHold').hidden = true;
+  $('item').className = 'item-monitor idle';
+  $('itemCode').textContent = '관리 자재 ' + items.length + '개 로드됨';
+  $('itemUnit').hidden = true;
+  $('itemLooseUnit').hidden = true;
+  $('itemPairBadge').hidden = true;
+  $('looseLabel').textContent = '잔량 (낱개)';
+  $('looseHead').classList.remove('mult-on');
+  $('itemName').textContent = '카메라 창 안에 바코드가 들어오게 비추세요';
+  ['loose', 'pallets', 'note', 'btnAdjUp', 'btnAdjDown'].forEach((id) => {
+    $(id).disabled = true;
+    if ($(id).tagName === 'INPUT') $(id).value = '';
+  });
+  updateCalc();
+  startCamera();
+}
+
+function updateCalc() {
+  const btn = $('save');
+  if (!current) {
+    btn.disabled = true; btn.classList.add('solo');
+    $('calcText').textContent = '';
+    $('saveLabel').textContent = '자재를 선택하세요';
+    return null;
+  }
+  const lS = $('loose').value.trim().replace(',', '.');
+  const pS = $('pallets').value.trim();
+  const noteS = $('note').value.trim();
+  const l = lS === '' ? null : Number(lS);
+  const p = pS === '' ? null : Number(pS);
+
+  if (l === null && p === null && looseAdj === 0 && !noteS) {
+    btn.disabled = true; btn.classList.add('solo');
+    $('calcText').textContent = '';
+    $('saveLabel').textContent = '잔량 또는 파렛트를 입력하세요';
+    return null;
+  }
+  const lMult = current.looseMult || 1;
+  const total = round((l || 0) * lMult + looseAdj + (p || 0) * current.unit);
+  if (total < 0) {
+    btn.disabled = true; btn.classList.add('solo');
+    $('calcText').textContent = '';
+    $('saveLabel').textContent = '수량이 0보다 작습니다';
+    return null;
+  }
+
+  const parts = [];
+  if (l !== null && l > 0) {
+    let base = lMult > 1 ? lMult + '×' + l : '낱개 ' + l;
+    if (looseAdj > 0) base += '+' + looseAdj;
+    else if (looseAdj < 0) base += '-' + Math.abs(looseAdj);
+    parts.push(base);
+  } else if (looseAdj !== 0) {
+    parts.push(looseAdj > 0 ? '낱개 +' + looseAdj : '낱개 -' + Math.abs(looseAdj));
+  }
+  if (p !== null && p > 0) parts.push(current.unit + '×' + p);
+
+  const screen = parts.length ? parts.join(' + ') : '메모만 저장';
+
+  btn.disabled = false; btn.classList.remove('solo');
+  $('calcText').textContent = screen;
+  $('saveLabel').textContent = fmt(total) + '개 저장 ⏎';
+  return { total, screen, pallets: p, loose: l, adj: looseAdj, note: noteS };
+}
+
+function save() {
+  if (!current || !$('pairModal').hidden) return;
+  if (!currentWorker) {
+    const w = prompt('처음 스캔 시 작업자 이름을 입력해주세요.\n(구글 시트에 [' + todayStr + '_이름] 탭이 생성됩니다)');
+    if (w && w.trim()) {
+      currentWorker = w.trim();
+      localStorage.setItem('inv_worker', currentWorker);
+      updateWorkerUI();
+    }
+  }
+  const c = updateCalc();
+  if (!c) return;
+
+  if (current.pairCode) {
+    document.activeElement && document.activeElement.blur();
+    pendingPairCalc = c;
+    $('pairCurInfo').textContent = '방금 입력: ' + current.name + ' · ' + fmt(c.total) + '개 (' + c.screen + ')';
+    $('pairTargetInfo').textContent = (current.pairName || current.pairCode) + ' [' + current.pairCode + ']';
+    $('pairQuestion').textContent = '도 동일하게 ' + fmt(c.total) + '개 입력하시겠습니까?';
+    $('btnPairYes').textContent = '예, 함께 저장 (각 ' + fmt(c.total) + '개)';
+    $('pairModal').hidden = false;
+    return;
+  }
+
+  executeSave(c, '');
+}
+
+function closePairModal() {
+  pendingPairCalc = null;
+  $('pairModal').hidden = true;
+}
+
+$('btnPairCancel').addEventListener('click', closePairModal);
+$('pairModal').addEventListener('click', (e) => {
+  if (e.target === $('pairModal')) closePairModal();
+});
+
+$('btnPairYes').addEventListener('click', () => {
+  if (!current || !pendingPairCalc) return;
+  const c = pendingPairCalc;
+  const targetPairCode = current.pairCode;
+  closePairModal();
+  executeSave(c, targetPairCode);
+});
+
+$('btnPairNo').addEventListener('click', () => {
+  if (!current || !pendingPairCalc) return;
+  const c = pendingPairCalc;
+  closePairModal();
+  executeSave(c, '');
+});
+
+function executeSave(c, chosenPairCode) {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const timeStr = pad(now.getHours()) + ':' + pad(now.getMinutes()) + ':' + pad(now.getSeconds());
+  const reqId = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+
+  const req = {
+    reqId: reqId,
+    code: current.code,
+    name: current.name,
+    vendor: current.vendor || '',
+    unit: current.unit,
+    looseMult: current.looseMult || 1,
+    pallets: c.pallets === null ? '' : c.pallets,
+    loose: c.loose === null ? '' : c.loose,
+    adj: c.adj,
+    note: c.note || '',
+    pairCode: chosenPairCode,
+    worker: currentWorker || '미지정',
+    qty: c.total,
+    formula: c.screen,
+    time: timeStr,
+    ts: now.getTime(),
+    state: 'pending'
+  };
+
+  let pairReq = null;
+  if (chosenPairCode) {
+    pairReq = {
+      reqId: reqId + '_pair',
+      code: chosenPairCode,
+      name: current.pairName || chosenPairCode,
+      vendor: current.vendor || '',
+      unit: current.unit,
+      looseMult: current.looseMult || 1,
+      pallets: c.pallets === null ? '' : c.pallets,
+      loose: c.loose === null ? '' : c.loose,
+      adj: c.adj,
+      note: c.note ? c.note + ' [세트자동]' : '세트자동(' + current.code + ')',
+      worker: currentWorker || '미지정',
+      qty: c.total,
+      formula: '세트연동(' + current.code + ': ' + c.screen + ')',
+      time: timeStr,
+      ts: now.getTime(),
+      state: 'pending'
+    };
+    recent.unshift(pairReq);
+  }
+  recent.unshift(req);
+
+  cancelPick();
+  send(req, pairReq);
+}
+
+/* ════════ 스캔 이력 수정/삭제 모달 ════════ */
+function openEditModal(rec) {
+  if (!rec) return;
+  if (rec.state === 'pending') return toast('아직 시트에 저장 중입니다. 1초 뒤 다시 눌러주세요.');
+  if (!rec.sheetName || !rec.row) {
+    return toast('상단 🔄 버튼을 눌러 동기화한 뒤 수정해주세요.');
+  }
+
+  editingRecord = rec;
+  editAdj = Number(rec.adj) || 0;
+  renderAdjBadge($('editAdjBadge'), editAdj);
+
+  pauseCameraForInput();
+  $('editTitle').textContent = rec.name || rec.code;
+  $('editSub').textContent = rec.code + ' · ' + rec.time + ' (' + rec.sheetName + ' ' + rec.row + '행)';
+  $('editLoose').value = rec.loose !== '' && rec.loose != null ? rec.loose : '';
+  $('editPallets').value = rec.pallets !== '' && rec.pallets != null ? rec.pallets : '';
+  $('editNote').value = rec.note || '';
+
+  const multVal = String(rec.looseMult || 1);
+  if ([...$('editMult').options].some((o) => o.value === multVal)) {
+    $('editMult').value = multVal;
+  } else {
+    $('editMult').value = '1';
+  }
+  updateEditPreview();
+  $('editModal').hidden = false;
+}
+
+function closeEditModal() {
+  editingRecord = null;
+  editAdj = 0;
+  $('editModal').hidden = true;
+  if (!current && $('targetModal').hidden && $('pairModal').hidden) startCamera();
+}
+
+$('editModal').addEventListener('click', (e) => {
+  if (e.target === $('editModal')) closeEditModal();
+});
+
+$('btnEditAdjUp').addEventListener('click', () => {
+  editAdj = round(editAdj + 1);
+  renderAdjBadge($('editAdjBadge'), editAdj);
+  updateEditPreview();
+});
+
+$('btnEditAdjDown').addEventListener('click', () => {
+  editAdj = round(editAdj - 1);
+  renderAdjBadge($('editAdjBadge'), editAdj);
+  updateEditPreview();
+});
+
+function updateEditPreview() {
+  if (!editingRecord) return;
+  const lS = $('editLoose').value.trim().replace(',', '.');
+  const pS = $('editPallets').value.trim();
+  const l = lS === '' ? 0 : (Number(lS) || 0);
+  const p = pS === '' ? 0 : (Number(pS) || 0);
+  const mult = Number($('editMult').value) || 1;
+  const unit = Number(editingRecord.unit) || 0;
+  const total = round(l * mult + editAdj + p * unit);
+  $('btnSaveEdit').textContent = '수정 저장 (총 ' + fmt(total) + '개)';
+}
+
+['editLoose', 'editPallets', 'editMult'].forEach((id) => {
+  $(id).addEventListener('input', updateEditPreview);
+  $(id).addEventListener('change', updateEditPreview);
+});
+
+$('btnSaveEdit').addEventListener('click', async () => {
+  if (!editingRecord) return;
+  const target = editingRecord;
+  const btn = $('btnSaveEdit');
+  btn.disabled = true;
+  btn.textContent = '시트 수정 중...';
+
+  try {
+    const data = await call('POST', {
+      action: 'edit',
+      sheetName: target.sheetName,
+      row: target.row,
+      code: target.code,
+      unit: target.unit,
+      looseMult: $('editMult').value,
+      loose: $('editLoose').value.trim(),
+      adj: editAdj,
+      pallets: $('editPallets').value.trim(),
+      note: $('editNote').value.trim()
+    });
+    const idx = recent.indexOf(target);
+    if (idx > -1) recent[idx] = Object.assign({ state: 'done' }, data.record);
+    renderRecent();
+    toast('수정 완료! 실사집계 시트도 자동 반영되었습니다.');
+    closeEditModal();
+  } catch (e) {
+    toast('수정 실패: ' + e.message);
+  } finally {
+    btn.disabled = false;
+    updateEditPreview();
+  }
+});
+
+$('btnDelRecord').addEventListener('click', async () => {
+  if (!editingRecord) return;
+  if (!confirm('이 스캔 기록을 삭제할까요?\n구글 시트에서도 삭제되며 실사집계가 자동 재계산됩니다.')) return;
+
+  const target = editingRecord;
+  const btn = $('btnDelRecord');
+  btn.disabled = true;
+  try {
+    await call('POST', {
+      action: 'delete',
+      sheetName: target.sheetName,
+      row: target.row,
+      code: target.code
+    });
+    const idx = recent.indexOf(target);
+    if (idx > -1) recent.splice(idx, 1);
+    renderRecent();
+    toast('삭제 완료되었습니다.');
+    closeEditModal();
+  } catch (e) {
+    toast('삭제 실패: ' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+/* ════════ 서버 통신 ════════ */
+async function call(method, payload) {
+  const body = Object.assign({}, payload, { key: API_KEY });
+  const res = method === 'GET'
+    ? await fetch(API_URL + '?' + new URLSearchParams(body))
+    : await fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body) });
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || '오류');
+  return data;
+}
+
+async function boot() {
+  $('itemCode').textContent = '구글 시트 동기화 중...';
+  try {
+    const data = await call('GET', { action: 'boot' });
+    if (data.date && data.date !== todayStr) {
+      todayStr = data.date;
+      loadLocalTargets();
+    }
+    updateWorkerUI();
+    const rawItems = data.items || [];
+    sheetTargetMeta = detectSheetTargets(rawItems);
+    items = rawItems.map((it) => Object.assign({}, it, { looseMult: getLooseMult(it) }));
+    itemMap = {};
+    items.forEach((it) => { itemMap[it.code] = it; });
+    itemsByLen = items.slice().sort((a, b) => b.code.length - a.code.length);
+    recent = (data.recent || []).map((r) => Object.assign({ state: 'done' }, r));
+    if (!current) $('itemCode').textContent = '관리 자재 ' + items.length + '개 로드됨';
+    renderRecent();
+  } catch (e) {
+    toast('동기화 실패: ' + e.message);
+  }
+}
+
+async function send(req, pairReq) {
+  renderRecent();
+  try {
+    const data = await call('POST', Object.assign({ action: 'save' }, req));
+    const resObj = data.result || data;
+    const idx = recent.indexOf(req);
+    if (idx > -1 && resObj.record) {
+      recent[idx] = Object.assign({ state: 'done' }, resObj.record);
+    }
+    if (pairReq) {
+      const pIdx = recent.indexOf(pairReq);
+      if (pIdx > -1 && resObj.pairedRecord) {
+        recent[pIdx] = Object.assign({ state: 'done' }, resObj.pairedRecord);
+      }
+    }
+  } catch (e) {
+    req.state = 'failed';
+    if (pairReq) pairReq.state = 'failed';
+    toast('저장 실패: 동기화 후 다시 시도해주세요.');
+  }
+  renderRecent();
+}
+
+/* ════════ 하단 3탭 렌더링 (오늘 실사대상 / 스캔이력 / 실사집계) ════════ */
+let currentDisplayedLogs = [];
+
+function setViewMode(mode) {
+  viewMode = mode;
+  $('tabTarget').classList.toggle('active', mode === 'target');
+  $('tabLog').classList.toggle('active', mode === 'log');
+  $('tabSum').classList.toggle('active', mode === 'summary');
+  $('targetPanel').hidden = (mode !== 'target');
+  $('logSubbar').hidden = (mode === 'target');
+  renderRecent();
+}
+
+$('list').addEventListener('click', (e) => {
+  if (viewMode === 'target') {
+    const tEl = e.target.closest('[data-target-code]');
+    if (!tEl) return;
+    const code = tEl.dataset.targetCode;
+    const item = itemMap[code];
+    if (item) {
+      pick(item, 'target');
+    } else {
+      toast('마스터(단량) 시트에 등록되지 않은 자재코드입니다: ' + code);
+    }
+    return;
+  }
+  if (viewMode === 'summary') {
+    toast('개별 수정은 [오늘 스캔이력] 탭에서 항목을 터치하세요.');
+    return;
+  }
+  const rowEl = e.target.closest('[data-log-idx]');
+  if (!rowEl) return;
+  const rec = currentDisplayedLogs[+rowEl.dataset.logIdx];
+  if (rec) openEditModal(rec);
+});
+
+function updateTargetProgressBadge() {
+  const active = getActiveTargets();
+  const doneMap = getTodayDoneMap();
+  const total = active.codes.length;
+  let doneCnt = 0;
+  for (let i = 0; i < total; i++) {
+    if (doneMap[active.codes[i]]) doneCnt++;
+  }
+  const remain = total - doneCnt;
+  const pct = total > 0 ? Math.round((doneCnt / total) * 100) : 0;
+
+  const badge = $('targetRemainBadge');
+  if (total === 0) {
+    badge.hidden = true;
+  } else {
+    badge.hidden = false;
+    badge.textContent = remain === 0 ? '완료' : String(remain);
+    badge.classList.toggle('done-all', remain === 0);
+  }
+
+  $('targetProgText').textContent = '진행률: 완료 ' + doneCnt + ' / 대상 ' + total + '종 (' + pct + '%)';
+  $('targetProgFill').style.width = pct + '%';
+  const srcChip = $('targetSrcChip');
+  if (active.source === 'sheet') {
+    srcChip.textContent = '시트 변동 자동연동';
+    srcChip.classList.add('sheet');
+  } else {
+    srcChip.textContent = total ? ('붙여넣기 · ' + todayStr) : '대상 미등록';
+    srcChip.classList.remove('sheet');
+  }
+  return { active, doneMap, total, doneCnt, remain };
+}
+
+function renderRecent() {
+  const list = $('list');
+  const targetStats = updateTargetProgressBadge();
+
+  if (viewMode === 'target') {
+    const { active, doneMap, total, remain } = targetStats;
+    if (total === 0) {
+      list.innerHTML = '<li class="empty">오늘(' + todayStr + ') 등록된 실사대상 코드가 없습니다.<br>위 <b>[📋 대상 코드 불러오기]</b> 버튼으로 auto-order 코드를 붙여넣으세요.</li>';
+      return;
+    }
+
+    const rows = active.codes.map((code) => {
+      const item = itemMap[code] || null;
+      const done = doneMap[code] || null;
+      return { code, item, done };
+    });
+
+    const filtered = onlyPendingTargets ? rows.filter((r) => !r.done) : rows;
+    if (!filtered.length && onlyPendingTargets && remain === 0) {
+      list.innerHTML = '<li class="empty celebrate">🎉 오늘 실사대상 ' + total + '종을 모두 완료했습니다!<br><span style="font-size:12px;color:var(--sub);font-weight:600">완료된 품목을 보려면 위 [미완료만 보기]를 해제하세요.</span></li>';
+      return;
+    }
+
+    list.innerHTML = filtered.map((r) => {
+      const m = r.item;
+      const d = r.done;
+      const chip = d
+        ? '<span class="status-chip done">✓ 완료</span>'
+        : (m ? '<span class="status-chip todo">미완료</span>' : '<span class="status-chip unreg">미등록</span>');
+      const title = m ? m.name : ('품번 ' + r.code + ' (단량 미등록)');
+      const subParts = [r.code];
+      if (m && m.vendor) subParts.push(m.vendor);
+      if (m) subParts.push('단량 ' + fmt(m.unit) + (m.looseMult > 1 ? ' · ×' + m.looseMult : ''));
+      const rightHtml = d
+        ? '<div class="row-qty"><b style="color:#059669">' + fmt(d.qty) + '</b><span style="font-size:11px;color:var(--sub)">' + d.count + '회 스캔</span></div>'
+        : (m ? '<div class="row-qty"><span class="edit-pill">입력 ▸</span></div>' : '');
+      return '<li class="row ' + (d ? 'target-done' : '') + '" data-target-code="' + esc(r.code) + '">' +
+               chip +
+               '<div class="row-main"><p class="row-name">' + esc(title) + '</p><p class="row-sub">' + esc(subParts.join(' · ')) + '</p></div>' +
+               rightHtml +
+             '</li>';
+    }).join('');
+    return;
+  }
+
+  const myLogs = currentWorker
+    ? recent.filter((r) => !r.worker || r.worker === currentWorker)
+    : recent;
+  currentDisplayedLogs = myLogs;
+
+  if (viewMode === 'log') {
+    $('subbarHint').textContent = '항목을 터치해 수량 수정/삭제';
+    $('recentMeta').textContent = todayStr + ' · ' + myLogs.length + '건';
+    if (!myLogs.length) {
+      list.innerHTML = '<li class="empty">오늘(' + todayStr + ') 스캔한 내역이 없습니다</li>';
+      return;
+    }
+    list.innerHTML = myLogs.map((r, i) => {
+      const tags = [r.code, r.vendor, r.worker ? '👤' + r.worker : '', r.formula].filter(Boolean).join(' · ');
+      const noteHtml = r.note ? '<p class="row-note">📌 ' + esc(r.note) + '</p>' : '';
+      return '<li class="row ' + (r.state || 'done') + '" data-log-idx="' + i + '">' +
+               '<span class="time-chip">' + esc(r.time || '--:--') + '</span>' +
+               '<div class="row-main"><p class="row-name">' + esc(r.name || r.code) + '</p><p class="row-sub">' + esc(tags) + '</p>' + noteHtml + '</div>' +
+               '<div class="row-qty"><b>' + fmt(r.qty) + '</b><button type="button" class="edit-pill">수정</button></div>' +
+             '</li>';
+    }).join('');
+    return;
+  }
+
+  const groups = {};
+  const order = [];
+  recent.forEach((r) => {
+    if (r.state === 'failed') return;
+    if (!groups[r.code]) {
+      order.push(r.code);
+      groups[r.code] = { code: r.code, name: r.name, vendor: r.vendor, total: 0, count: 0, byWorker: {}, notes: [] };
+    }
+    const g = groups[r.code];
+    g.total = round(g.total + (Number(r.qty) || 0));
+    g.count += 1;
+    const w = r.worker || '미지정';
+    g.byWorker[w] = round((g.byWorker[w] || 0) + (Number(r.qty) || 0));
+    if (r.note) g.notes.push(w + ': ' + r.note);
+  });
+
+  $('subbarHint').textContent = '전체 작업자 당일 합산 집계';
+  $('recentMeta').textContent = todayStr + ' · 총 ' + order.length + '종';
+  if (!order.length) {
+    list.innerHTML = '<li class="empty">오늘(' + todayStr + ') 집계된 품목이 없습니다</li>';
+    return;
+  }
+  list.innerHTML = order.map((c) => {
+    const g = groups[c];
+    const workerStr = Object.keys(g.byWorker).map((w) => w + '(' + fmt(g.byWorker[w]) + ')').join(' / ');
+    const noteHtml = g.notes.length ? '<p class="row-note">📌 ' + esc(g.notes.join(' | ')) + '</p>' : '';
+    return '<li class="row done">' +
+             '<div class="row-main"><p class="row-name">' + esc(g.name) + '</p><p class="row-sub">' + esc(g.code) + (g.vendor ? ' · ' + esc(g.vendor) : '') + ' · 👤 ' + esc(workerStr) + '</p>' + noteHtml + '</div>' +
+             '<div class="row-qty"><b>총 ' + fmt(g.total) + '</b><span style="font-size:11px;color:var(--sub)">' + g.count + '회 스캔</span></div>' +
+           '</li>';
+  }).join('');
+}
+
+/* ════════ 검색 및 이벤트 ════════ */
+const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, '');
+$('search').addEventListener('focus', () => { pauseCameraForInput(); renderSuggest(); });
+$('search').addEventListener('input', renderSuggest);
+
+function renderSuggest() {
+  const box = $('suggest');
+  const q = norm($('search').value);
+  const all = !q ? items : items.filter((m) => m.code.toLowerCase().indexOf(q) > -1 || norm(m.name).indexOf(q) > -1 || norm(m.vendor).indexOf(q) > -1);
+  suggestions = all.slice(0, 60);
+  box.innerHTML = suggestions.length
+    ? suggestions.map((m, i) => {
+        const pairTag = m.pairCode ? ' · 🔗세트' : '';
+        return '<li><button type="button" data-i="' + i + '">' +
+          '<span class="s-code">[' + esc(m.code) + ']</span>' +
+          '<span class="s-name">' + esc(m.name) + (m.vendor ? ' · ' + esc(m.vendor) : '') + '</span>' +
+          '<span class="s-unit">단량:' + fmt(m.unit) + (m.looseMult > 1 ? ' / ×' + m.looseMult : '') + pairTag + '</span>' +
+        '</button></li>';
+      }).join('')
+    : '<li class="empty">일치하는 관리 자재가 없습니다</li>';
+  box.hidden = false;
+}
+
+$('suggest').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-i]');
+  if (!b) return;
+  $('search').value = '';
+  $('suggest').hidden = true;
+  pick(suggestions[+b.dataset.i], 'search');
+});
+
+document.addEventListener('pointerdown', (e) => {
+  if (!e.target.closest('.search-wrap') && !$('suggest').hidden) {
+    $('suggest').hidden = true;
+    if (!current) startCamera();
+  }
+});
+
+['loose', 'pallets', 'note'].forEach((id) => $(id).addEventListener('input', updateCalc));
+$('loose').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('pallets').focus(); } });
+$('pallets').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); save(); } });
+$('note').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); save(); } });
+$('save').addEventListener('click', save);
+$('camHold').addEventListener('click', cancelPick);
+$('syncBtn').addEventListener('click', () => { toast('오늘(' + todayStr + ') 시트 데이터를 새로 불러옵니다.'); boot(); });
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    stopCameraCompletely();
+  } else if (document.visibilityState === 'visible' && !current && $('editModal').hidden && $('pairModal').hidden && $('targetModal').hidden) {
+    startCamera();
+  }
+});
+
+function initBackGuard() {
+  try {
+    history.pushState({ g: 1 }, '', location.href);
+    window.addEventListener('popstate', () => {
+      if (!$('targetModal').hidden) { closeTargetModal(); history.pushState({ g: 1 }, '', location.href); return; }
+      if (!$('pairModal').hidden) { closePairModal(); history.pushState({ g: 1 }, '', location.href); return; }
+      if (!$('editModal').hidden) { closeEditModal(); history.pushState({ g: 1 }, '', location.href); return; }
+      if (!$('suggest').hidden) { $('suggest').hidden = true; history.pushState({ g: 1 }, '', location.href); return; }
+      if (current) { cancelPick(); history.pushState({ g: 1 }, '', location.href); return; }
+      if (Date.now() - lastBackPress > 2000) {
+        lastBackPress = Date.now();
+        toast('뒤로가기를 한 번 더 누르면 종료됩니다.');
+        history.pushState({ g: 1 }, '', location.href);
+      }
+    });
+  } catch (e) {}
+}
+
+let actx = null;
+function beep(low) {
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state === 'suspended') actx.resume();
+    const o = actx.createOscillator(), g = actx.createGain(), t = actx.currentTime;
+    o.frequency.value = low ? 420 : 1450;
+    g.gain.setValueAtTime(0.15, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
+    o.connect(g); g.connect(actx.destination);
+    o.start(t); o.stop(t + 0.09);
+    if (navigator.vibrate) navigator.vibrate(low ? [70, 50, 70] : 50);
+  } catch (e) {}
+}
+
+let toastTimer = null;
+function toast(msg) {
+  const t = $('toast'); t.textContent = msg; t.hidden = false;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, 2800);
+}
+
+loadLocalTargets();
+updateWorkerUI();
+initBackGuard();
+boot();
+startCamera();
+</script>
+</body>
+</html>
