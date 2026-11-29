@@ -26,7 +26,7 @@
       --radius-md: 12px;
     }
 
-    - { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
     [hidden] { display: none !important; }
     svg.px { shape-rendering: crispEdges; flex-shrink: 0; }
 
@@ -165,7 +165,7 @@
     .item-monitor.reject { border-color: var(--danger); background: #fef2f2; }
     .item-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
     .item-code { font-size: 12px; font-weight: 800; color: var(--sub); font-variant-numeric: tabular-nums; }
-    .badges { display: flex; gap: 5px; }
+    .badges { display: flex; gap: 5px; flex-wrap: wrap; }
     .badge-pill { padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 800; background: #e2e8f0; color: #1e293b; }
     .badge-pill.mult { background: #fef3c7; color: #b45309; border: 1px solid #f59e0b; }
     .badge-pill.pair { background: #ecfdf5; color: #065f46; border: 1px solid #10b981; }
@@ -499,6 +499,7 @@
       <div class="item-top">
         <span class="item-code" id="itemCode">데이터 불러오는 중...</span>
         <div class="badges">
+          <span class="badge-pill" id="itemTargetBadge" hidden></span>
           <span class="badge-pill pair" id="itemPairBadge" hidden>🔗 세트자재</span>
           <span class="badge-pill mult" id="itemLooseUnit" hidden></span>
           <span class="badge-pill" id="itemUnit" hidden></span>
@@ -747,7 +748,6 @@ function saveLocalTargets(codes) {
   } catch (e) {}
 }
 
-// 마스터 시트 응답에 변동 여부/입출고량 컬럼이 있으면 자동 인식
 function detectSheetTargets(rawItems) {
   if (!Array.isArray(rawItems) || !rawItems.length) {
     return { detected: false, codes: [] };
@@ -798,8 +798,6 @@ function detectSheetTargets(rawItems) {
 }
 
 function getActiveTargets() {
-  // 시트에 변동/입출고량 컬럼이 있으면 자동 인식, 없으면 localStorage 붙여넣기 목록 사용
-  // (단, 시트 컬럼이 있더라도 사용자가 직접 붙여넣어 저장해 둔 목록이 있으면 사용자 목록 우선)
   if (localTargetCodes.length > 0) {
     return { source: 'local', codes: localTargetCodes };
   }
@@ -827,7 +825,6 @@ function parseTargetCodes(rawText) {
     const line = lines[i].trim();
     if (!line) continue;
 
-    // 탭 구분(엑셀/auto-order 표 복사)인 경우 첫 번째 코드 열 추출
     if (line.indexOf('\t') > -1) {
       const cols = line.split('\t').map((c) => c.trim()).filter(Boolean);
       const matchedCol = cols.find((c) => itemMap[c]) || cols.find((c) => /^\d{5,}$/.test(c.replace(/^["']|["']$/g, '')));
@@ -1262,6 +1259,7 @@ function rejectScan(code) {
   $('itemCode').textContent = code;
   $('itemName').textContent = '관리 대상 자재가 아닙니다 (단량 미등록)';
   $('itemPairBadge').hidden = true;
+  $('itemTargetBadge').hidden = true;
 }
 
 /* ════════ 자재 선택 · 계산 · 저장 ════════ */
@@ -1316,6 +1314,18 @@ function pick(item, source) {
   $('itemUnit').textContent = '1파렛트=' + fmt(item.unit);
   $('itemUnit').hidden = false;
 
+  const activeT = getActiveTargets();
+  const tBadge = $('itemTargetBadge');
+  if (activeT.codes.length > 0) {
+    const isT = activeT.codes.indexOf(item.code) > -1;
+    tBadge.hidden = false;
+    tBadge.textContent = isT ? '🎯 오늘 실사대상' : '⏭️ 변동없음 (패스)';
+    tBadge.style.background = isT ? '#dbeafe' : '#f1f5f9';
+    tBadge.style.color = isT ? '#1d4ed8' : '#64748b';
+  } else {
+    tBadge.hidden = true;
+  }
+
   if (item.pairCode) {
     $('itemPairBadge').textContent = '🔗 세트자재';
     $('itemPairBadge').hidden = false;
@@ -1360,6 +1370,7 @@ function cancelPick() {
   $('itemUnit').hidden = true;
   $('itemLooseUnit').hidden = true;
   $('itemPairBadge').hidden = true;
+  $('itemTargetBadge').hidden = true;
   $('looseLabel').textContent = '잔량 (낱개)';
   $('looseHead').classList.remove('mult-on');
   $('itemName').textContent = '카메라 창 안에 바코드가 들어오게 비추세요';
