@@ -165,7 +165,7 @@
     .item-monitor.reject { border-color: var(--danger); background: #fef2f2; }
     .item-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
     .item-code { font-size: 12px; font-weight: 800; color: var(--sub); font-variant-numeric: tabular-nums; }
-    .badges { display: flex; gap: 5px; flex-wrap: wrap; }
+    .badges { display: flex; gap: 5px; }
     .badge-pill { padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 800; background: #e2e8f0; color: #1e293b; }
     .badge-pill.mult { background: #fef3c7; color: #b45309; border: 1px solid #f59e0b; }
     .badge-pill.pair { background: #ecfdf5; color: #065f46; border: 1px solid #10b981; }
@@ -227,7 +227,6 @@
     .save-btn:disabled { background: #e2e8f0; color: #94a3b8; box-shadow: none; }
     .save-calc { font-size: 13px; font-weight: 700; color: rgba(255,255,255,0.92); }
 
-    /* ── 하단 3탭 카드 (실사대상 / 스캔이력 / 실사집계) ── */
     .log-card {
       margin: 12px 14px 0; background: var(--card);
       border: 1.5px solid var(--card-border); border-radius: var(--radius-lg);
@@ -260,7 +259,6 @@
       font-size: 11px; font-weight: 700; color: var(--sub); padding: 0 2px;
     }
 
-    /* ── 오늘 실사대상 컨트롤 & 진행률 패널 ── */
     .target-panel {
       padding: 12px 14px;
       background: #f8fafc;
@@ -385,7 +383,6 @@
       background: var(--ink); color: #fff; font-size: 15px; font-weight: 800;
     }
 
-    /* 대상 코드 붙여넣기 모달 */
     .target-textarea {
       width: 100%; min-height: 140px; padding: 12px;
       border-radius: 12px; border: 1.5px solid var(--field-border);
@@ -499,7 +496,6 @@
       <div class="item-top">
         <span class="item-code" id="itemCode">데이터 불러오는 중...</span>
         <div class="badges">
-          <span class="badge-pill" id="itemTargetBadge" hidden></span>
           <span class="badge-pill pair" id="itemPairBadge" hidden>🔗 세트자재</span>
           <span class="badge-pill mult" id="itemLooseUnit" hidden></span>
           <span class="badge-pill" id="itemUnit" hidden></span>
@@ -541,7 +537,6 @@
     </button>
   </section>
 
-  <!-- 하단 3탭: 오늘 실사대상 / 오늘 스캔이력 / 오늘 실사집계 -->
   <section class="log-card">
     <div class="log-header">
       <div class="tab-group">
@@ -558,7 +553,6 @@
       </div>
     </div>
 
-    <!-- 오늘 실사대상 전용 진행률 및 컨트롤 바 -->
     <div class="target-panel" id="targetPanel" hidden>
       <div class="target-top-row">
         <span class="target-prog-text" id="targetProgText">진행률: 완료 0 / 대상 0종 (0%)</span>
@@ -578,7 +572,6 @@
   </section>
 </main>
 
-<!-- ★ 대상 코드 불러오기(붙여넣기) 모달 -->
 <div class="modal-backdrop" id="targetModal" hidden>
   <div class="modal-sheet">
     <div class="modal-top">
@@ -603,7 +596,6 @@
   </div>
 </div>
 
-<!-- 백필름 / 프린트필름 동일 수량 입력 확인 팝업 -->
 <div class="modal-backdrop" id="pairModal" hidden>
   <div class="modal-sheet">
     <div class="modal-top">
@@ -622,7 +614,6 @@
   </div>
 </div>
 
-<!-- 완료된 스캔 이력 수정/삭제 모달 팝업 -->
 <div class="modal-backdrop" id="editModal" hidden>
   <div class="modal-sheet">
     <div class="modal-top">
@@ -717,7 +708,6 @@ let editingRecord = null;
 let editAdj = 0;
 let lastBackPress = 0;
 
-/* ════════ 오늘 실사대상 상태 (시트 자동감지 + localStorage YYYY-MM-DD 호환) ════════ */
 let sheetTargetMeta = { detected: false, codes: [] };
 let localTargetCodes = [];
 let onlyPendingTargets = true;
@@ -958,6 +948,71 @@ function getLooseMult(item) {
     if (r.type === 'vendor' && (v.indexOf(m) > -1 || n.indexOf(m) > -1)) return r.mult;
   }
   return 1;
+}
+
+/* ════════ 백필름 ↔ 프린트필름 자동 페어링 (Apps Script 수정 불필요) ════════ */
+function parseFilmSignature(name) {
+  const raw = String(name || '').trim();
+  const isBack = /(^|[^a-zA-Z])b\.?\s*film|백\s*필름/i.test(raw);
+  const isPrint = /(^|[^a-zA-Z])p\.?\s*film|프린트\s*필름/i.test(raw);
+  if (!isBack && !isPrint) return null;
+
+  const widthMatch = raw.match(/(\d{3})\s*mm/i);
+  const width = widthMatch ? Number(widthMatch[1]) : 0;
+  const base = raw
+    .replace(/b\.?\s*film|p\.?\s*film|백\s*필름|프린트\s*필름/gi, 'FILM')
+    .replace(/\(\s*\d+\s*mm\s*\)/gi, '')
+    .replace(/\d+\s*mm/gi, '')
+    .replace(/[\s,()\-_.]/g, '')
+    .toUpperCase();
+
+  return { side: isBack ? 'B' : 'P', width, base };
+}
+
+function attachFilmPairs(list) {
+  const WIDTH_PAIRS = {
+    315: [140, 160],
+    140: [315, 295],
+    160: [315],
+    295: [130, 140],
+    130: [295]
+  };
+  const sigMap = {};
+  list.forEach((it) => { sigMap[it.code] = parseFilmSignature(it.name); });
+
+  list.forEach((cur, i) => {
+    if (cur.pairCode) return;
+    const sig = sigMap[cur.code];
+    if (!sig) return;
+
+    const targetSide = sig.side === 'B' ? 'P' : 'B';
+    const expectedWidths = WIDTH_PAIRS[sig.width] || [];
+    let best = null;
+    let bestScore = -1;
+
+    for (let j = 0; j < list.length; j++) {
+      if (i === j) continue;
+      const cand = list[j];
+      const cSig = sigMap[cand.code];
+      if (!cSig || cSig.side !== targetSide) continue;
+      if (cSig.base !== sig.base) continue;
+
+      let score = 10;
+      if (expectedWidths.indexOf(cSig.width) > -1) score += 20;
+      if (cur.vendor && cand.vendor === cur.vendor) score += 5;
+      if (Math.abs(Number(cand.code) - Number(cur.code)) <= 4) score += 3;
+
+      if (score > bestScore) {
+        bestScore = score;
+        best = cand;
+      }
+    }
+
+    if (best) {
+      cur.pairCode = best.code;
+      cur.pairName = best.name;
+    }
+  });
 }
 
 /* ════════ 무대기 즉시 실행 카메라 엔진 ════════ */
@@ -1259,7 +1314,6 @@ function rejectScan(code) {
   $('itemCode').textContent = code;
   $('itemName').textContent = '관리 대상 자재가 아닙니다 (단량 미등록)';
   $('itemPairBadge').hidden = true;
-  $('itemTargetBadge').hidden = true;
 }
 
 /* ════════ 자재 선택 · 계산 · 저장 ════════ */
@@ -1314,18 +1368,6 @@ function pick(item, source) {
   $('itemUnit').textContent = '1파렛트=' + fmt(item.unit);
   $('itemUnit').hidden = false;
 
-  const activeT = getActiveTargets();
-  const tBadge = $('itemTargetBadge');
-  if (activeT.codes.length > 0) {
-    const isT = activeT.codes.indexOf(item.code) > -1;
-    tBadge.hidden = false;
-    tBadge.textContent = isT ? '🎯 오늘 실사대상' : '⏭️ 변동없음 (패스)';
-    tBadge.style.background = isT ? '#dbeafe' : '#f1f5f9';
-    tBadge.style.color = isT ? '#1d4ed8' : '#64748b';
-  } else {
-    tBadge.hidden = true;
-  }
-
   if (item.pairCode) {
     $('itemPairBadge').textContent = '🔗 세트자재';
     $('itemPairBadge').hidden = false;
@@ -1370,7 +1412,6 @@ function cancelPick() {
   $('itemUnit').hidden = true;
   $('itemLooseUnit').hidden = true;
   $('itemPairBadge').hidden = true;
-  $('itemTargetBadge').hidden = true;
   $('looseLabel').textContent = '잔량 (낱개)';
   $('looseHead').classList.remove('mult-on');
   $('itemName').textContent = '카메라 창 안에 바코드가 들어오게 비추세요';
@@ -1499,7 +1540,7 @@ function executeSave(c, chosenPairCode) {
     loose: c.loose === null ? '' : c.loose,
     adj: c.adj,
     note: c.note || '',
-    pairCode: chosenPairCode,
+    pairCode: '',
     worker: currentWorker || '미지정',
     qty: c.total,
     formula: c.screen,
@@ -1510,17 +1551,23 @@ function executeSave(c, chosenPairCode) {
 
   let pairReq = null;
   if (chosenPairCode) {
+    const pairItem = itemMap[chosenPairCode];
+    const pUnit = pairItem ? pairItem.unit : current.unit;
+    const pMult = pairItem ? (pairItem.looseMult || 1) : (current.looseMult || 1);
+    const sameSpec = (pUnit === current.unit && pMult === (current.looseMult || 1));
+
     pairReq = {
       reqId: reqId + '_pair',
       code: chosenPairCode,
-      name: current.pairName || chosenPairCode,
-      vendor: current.vendor || '',
-      unit: current.unit,
-      looseMult: current.looseMult || 1,
-      pallets: c.pallets === null ? '' : c.pallets,
-      loose: c.loose === null ? '' : c.loose,
-      adj: c.adj,
-      note: c.note ? c.note + ' [세트자동]' : '세트자동(' + current.code + ')',
+      name: (pairItem && pairItem.name) || current.pairName || chosenPairCode,
+      vendor: (pairItem && pairItem.vendor) || current.vendor || '',
+      unit: pUnit,
+      looseMult: sameSpec ? pMult : 1,
+      pallets: sameSpec ? (c.pallets === null ? '' : c.pallets) : '',
+      loose: sameSpec ? (c.loose === null ? '' : c.loose) : c.total,
+      adj: sameSpec ? c.adj : 0,
+      note: c.note ? c.note + ' [세트자동:' + current.code + ']' : '세트자동(' + current.code + ')',
+      pairCode: '',
       worker: currentWorker || '미지정',
       qty: c.total,
       formula: '세트연동(' + current.code + ': ' + c.screen + ')',
@@ -1687,6 +1734,7 @@ async function boot() {
     const rawItems = data.items || [];
     sheetTargetMeta = detectSheetTargets(rawItems);
     items = rawItems.map((it) => Object.assign({}, it, { looseMult: getLooseMult(it) }));
+    attachFilmPairs(items);
     itemMap = {};
     items.forEach((it) => { itemMap[it.code] = it; });
     itemsByLen = items.slice().sort((a, b) => b.code.length - a.code.length);
@@ -1702,26 +1750,33 @@ async function send(req, pairReq) {
   renderRecent();
   try {
     const data = await call('POST', Object.assign({ action: 'save' }, req));
-    const resObj = data.result || data;
+    const rec = (data.result && data.result.record) || data.record;
     const idx = recent.indexOf(req);
-    if (idx > -1 && resObj.record) {
-      recent[idx] = Object.assign({ state: 'done' }, resObj.record);
-    }
-    if (pairReq) {
-      const pIdx = recent.indexOf(pairReq);
-      if (pIdx > -1 && resObj.pairedRecord) {
-        recent[pIdx] = Object.assign({ state: 'done' }, resObj.pairedRecord);
-      }
+    if (idx > -1 && rec) {
+      recent[idx] = Object.assign({ state: 'done' }, rec);
     }
   } catch (e) {
     req.state = 'failed';
-    if (pairReq) pairReq.state = 'failed';
     toast('저장 실패: 동기화 후 다시 시도해주세요.');
+  }
+
+  if (pairReq) {
+    try {
+      const pData = await call('POST', Object.assign({ action: 'save' }, pairReq));
+      const pRec = (pData.result && pData.result.record) || pData.record;
+      const pIdx = recent.indexOf(pairReq);
+      if (pIdx > -1 && pRec) {
+        recent[pIdx] = Object.assign({ state: 'done' }, pRec);
+      }
+    } catch (e) {
+      pairReq.state = 'failed';
+      toast('짝꿍 필름(' + pairReq.code + ') 저장 실패: 이력을 확인해주세요.');
+    }
   }
   renderRecent();
 }
 
-/* ════════ 하단 3탭 렌더링 (오늘 실사대상 / 스캔이력 / 실사집계) ════════ */
+/* ════════ 하단 3탭 렌더링 ════════ */
 let currentDisplayedLogs = [];
 
 function setViewMode(mode) {
